@@ -1,0 +1,11 @@
+All rights reserved.
+
+Copyright (c) 2026 Mario Di Modica
+
+This repository is published so it can be read. It is not open source and no licence is granted: no part of it — source code, documentation, design or other content — may be copied, modified, merged, published, distributed, sublicensed, sold or otherwise used without the copyright holder's prior written permission.
+
+Third-party assets keep their own licences. The 0xProto typefaces in `src/assets/fonts` belong to the 0xType Project Authors and remain under the SIL Open Font License, Version 1.1, whose text ships beside them as `src/assets/fonts/OFL-0xProto.txt`; every dependency remains under the terms it ships with.
+
+`public/portrait.jpg` is a personal photograph and part of this work, so the reservation above covers it; it grants nobody a right to reuse the likeness of the person in it.
+
+The software is provided "as is", without warranty of any kind, express or implied.
