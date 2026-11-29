@@ -8,6 +8,8 @@ it — no navigation, no header, no footer, no page behind the grid.
 > visit and cached by its `ETag` after that. Nothing is generated at build time, so an
 > update means replacing the PDF, never editing prose.
 
+This repository is not open source: all rights are reserved, see [LICENSE](LICENSE).
+
 ## Stack
 
 Versions are the ones `package.json` pins. Development runs on Node 26; the CI and Pages
