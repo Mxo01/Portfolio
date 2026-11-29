@@ -204,10 +204,12 @@ code. A bug fix ships with a test that fails before the fix and passes after.
 
 - `.github/workflows/ci.yml` — on every pull request into `main` only: the same commit already
   ran there, so a merge does not re-run it. `npm ci`, `npm run typecheck`, `npm run lint`,
-  `npm run test:run`, then `npm run test:coverage`, whose 100% thresholds sit in the script so a
-  gap fails the job instead of warning.
+  then a single `npm run test:coverage`: the suite runs once, and the 100% thresholds sit in
+  that script, so a gap fails the job instead of warning.
 - `.github/workflows/gitleaks.yml` — a full-history secret scan (`fetch-depth: 0`) with
-  `.gitleaks.toml`, which extends the default rule set and allowlists the lockfile. The job
+  `.gitleaks.toml`, which extends the default rule set and allowlists the lockfile. It runs
+  on every pull request and on pushes to `main` only — a pull request scans its own commit,
+  so a branch push would scan it twice — and a newer run cancels the one it replaces. The job
   asks for `pull-requests: read` as well as `contents: read`, because the action lists a
   PR's commits and a read-only token failed the run with a 403.
 - `.github/workflows/deploy.yml` — on every push to `main` and on demand: `npm ci`,
