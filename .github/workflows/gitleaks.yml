@@ -2,7 +2,14 @@ name: gitleaks
 
 on:
   push:
+    branches: [main]
   pull_request:
+
+# A pull request scans its own commit, so a branch push would scan it twice: the
+# push trigger is limited to `main`, and a newer run cancels the one it replaces.
+concurrency:
+  group: gitleaks-${{ github.ref }}
+  cancel-in-progress: true
 
 # On a pull_request event the action lists the PR's commits to decide what to
 # scan, which the default read-only token can't do — the job died on a 403

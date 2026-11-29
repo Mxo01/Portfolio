@@ -366,15 +366,20 @@ never deleted code.
 
 `.github/workflows/ci.yml` runs on every pull request into `main` only: the same commit
 already ran there, so a merge does not re-run it. `npm ci`, `npm run typecheck`,
-`npm run lint`, `npm run test:run`, then `npm run test:coverage`. A type error, a lint
-error or a failing test stops the branch before it ships; the coverage run reports the
-included files against the 100% gate.
+`npm run lint`, then a single `npm run test:coverage` — the suite runs once, and the 100%
+thresholds live in that script, so a gap fails the job instead of warning. A type error, a
+lint error, a failing test or a hole in coverage stops the branch before it ships.
 
-`.github/workflows/gitleaks.yml` scans the full history on every push and pull request
-(`fetch-depth: 0`) with `.gitleaks.toml`, which extends the default rule set and allowlists
-the lockfile. The job asks for `pull-requests: read` as well as `contents: read`: on a
-`pull_request` event the action lists the PR's commits, and a read-only token made it fail
-with a 403 while the identical push run passed.
+`.github/workflows/gitleaks.yml` scans the full history (`fetch-depth: 0`) with
+`.gitleaks.toml`, which extends the default rule set and allowlists the lockfile. It runs on
+every pull request and on pushes to `main` only — a pull request scans its own commit, so a
+branch push would scan it twice — and a newer run cancels the one it replaces. The job asks
+for `pull-requests: read` as well as `contents: read`: on a `pull_request` event the action
+lists the PR's commits, and a read-only token made it fail with a 403 while the identical
+push run passed.
+
+`main` requires both checks — `Typecheck, lint, tests` and `scan` — before a pull request can
+merge.
 
 ## Deploy
 
