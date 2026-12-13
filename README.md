@@ -182,31 +182,36 @@ reaches the prompt by scrolling. Output that fits stays where every shell leaves
 
 ## Inputs
 
-| Key                            | Effect                                                    |
-| ------------------------------ | --------------------------------------------------------- |
-| `Enter`                        | run the line                                              |
-| `Tab`                          | complete the command, then the path; advance an open menu |
-| `Shift+Tab`                    | walk an open menu backwards                               |
-| `Escape`                       | close the completion menu, leave the line as it is        |
-| `↑` `↓`                        | walk the history; the draft is kept while browsing        |
-| `Ctrl+L`                       | clear the screen                                          |
-| `Ctrl+C`                       | cancel the line (`^C`)                                    |
-| `Ctrl+C` / `Cmd+C` (selection) | copy the selection                                        |
-| `Ctrl`/`Option+Backspace`      | delete the word behind the cursor                         |
-| `Cmd+Backspace`                | empty the line                                            |
-| `Ctrl`/`Cmd` + click           | follow a link; a plain click stays inert                  |
-| `Backspace`                    | delete the last character                                 |
+| Key                            | Effect                                                          |
+| ------------------------------ | --------------------------------------------------------------- |
+| `Enter`                        | run the line                                                    |
+| `Tab`                          | complete the command, then the path; advance an open menu       |
+| `Shift+Tab`                    | walk an open menu backwards                                     |
+| `Escape`                       | close the completion menu, leave the line as it is              |
+| `↑` `↓`                        | walk the history; the draft is kept while browsing              |
+| `Ctrl+L`                       | clear the screen                                                |
+| `Ctrl+C`                       | cancel the line (`^C`)                                          |
+| `Ctrl+C` / `Cmd+C` (selection) | copy the selection                                              |
+| `Ctrl`/`Option+Backspace`      | delete the word behind the cursor                               |
+| `Cmd+Backspace`                | empty the line                                                  |
+| `Ctrl`/`Cmd` + click           | follow a link; a plain click follows it unless text is selected |
+| `Backspace`                    | delete the last character                                       |
 
 A chord is decided once, on the key press, by `src/lib/terminal/keymap.ts`: it is the only
 place that knows what `Ctrl+C` means with and without a selection, and it prevents the
 browser default before xterm can also emit a `\x7f` or a control byte. Tab completion is
 prefix-only — one candidate is inserted whole, with the slash that opens its level; several
 open a menu under the prompt, listed once, and every later Tab rewrites only the token the
-menu was opened on. Copying does not print a line: a selection writes to the clipboard as it
-is dragged, and a small notice in the grid's own typeface — `copied · 3 lines`,
-`copied · 128 chars` — sits in the corner and fades, or disappears at once when the OS asks
-for reduced motion. The write is fire and forget: a browser without a clipboard, or a
-refused permission, never prints an error and never blocks the next key.
+menu was opened on. The same completion shows before Tab: while the first token of a line is
+being typed, the rest of the command it would complete to follows the draft as dim ghost
+text, so a visitor sees where the word is going. The ghost is display only — it never enters
+the draft, the history or the execution — it waits while the menu is open or a script plays,
+and it is dropped when the row plus the ghost would not fit the grid, so the prompt never
+wraps. Tab is still the only key that accepts it. Copying does not print a line: a selection
+writes to the clipboard as it is dragged, and a small notice in the grid's own typeface —
+`copied · 3 lines`, `copied · 128 chars` — sits in the corner and fades, or disappears at
+once when the OS asks for reduced motion. The write is fire and forget: a browser without a
+clipboard, or a refused permission, never prints an error and never blocks the next key.
 
 ## Content tree
 

@@ -1,14 +1,22 @@
 import { act, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { MockInstance } from "vitest";
 
-import { CLEAR_LINE, CLEAR_SCREEN, NEWLINE, paintLine, paintLines } from "@/features/terminal/ansi";
+import {
+	CLEAR_LINE,
+	CLEAR_SCREEN,
+	NEWLINE,
+	paintLine,
+	paintLines,
+	paintText
+} from "@/features/terminal/ansi";
 import { TERMINAL_OPTIONS } from "@/features/terminal/options";
 import { THEMES } from "@/features/terminal/theme";
 import { TerminalScreen } from "@/features/terminal/terminal-screen";
 import type { CvLoadResult } from "@/lib/cv";
 import type * as portraitModule from "@/lib/portrait";
 import { HOME_PATH } from "@/lib/terminal/constants";
-import { PROMPT_ARROW, promptRow } from "@/lib/terminal/prompt";
+import { PROMPT_ARROW, promptRow, rowWidth } from "@/lib/terminal/prompt";
 import { EXPORT_CV_DEBRIEF, EXPORT_CV_STEPS } from "@/lib/terminal/script-data";
 import { CV_SECTIONS } from "@/test/fixtures/cv";
 import { INK, solidGrid } from "@/test/fixtures/portrait";
@@ -49,6 +57,9 @@ const ENTER = "\r";
 const TAB = "\t";
 /** Walk the cursor back up the rows a wrapped prompt wrote: only erasing needs it. */
 const CURSOR_UP = "\x1b[A";
+/** DECSC/DECRC: the suggestion is written past the cursor and the cursor taken straight back. */
+const SAVE_CURSOR = "\x1b7";
+const RESTORE_CURSOR = "\x1b8";
 const ARROW_UP = CURSOR_UP;
 const ARROW_DOWN = "\x1b[B";
 const CTRL_L = "\x0c";
@@ -60,6 +71,31 @@ const CV_URL = `${import.meta.env.BASE_URL}cv/mario-dimodica-cv.pdf`;
 const PORTRAIT_URL = `${import.meta.env.BASE_URL}portrait.jpg`;
 const THEME_KEY = "portfolio-theme";
 const DOWNLOAD_NAME = "mario-dimodica-cv.pdf";
+
+/** An address xterm finds in the CV's prose: a published site, and where mail belongs. */
+const WEB_TARGET = "https://example.test/cv";
+const MAIL_TARGET = "mailto:mario@example.test";
+/** What a drag left selected: a live selection is what keeps a plain click inert. */
+const SELECTED_TEXT = "one line";
+
+/**
+ * The suggestion: `wh` is a prefix only `whoami` extends, so the rest of that command is
+ * the one thing the ghost can promise.
+ */
+const SUGGESTED_DRAFT = "wh";
+const SUGGESTED_COMPLETION = "whoami";
+const SUGGESTED_SUFFIX = SUGGESTED_COMPLETION.slice(SUGGESTED_DRAFT.length);
+/** Several commands share it and agree on nothing after it: no suffix to promise. */
+const AMBIGUOUS_DRAFT = "c";
+/** No command starts here. */
+const UNMATCHED_DRAFT = "zz";
+/** Past the first token there is no command left to complete. */
+const ARGUMENT_DRAFT = "cd /";
+/**
+ * A closed quote around the only command that starts with `l`: the completion is written
+ * back with both quotes, so it no longer extends the draft it was typed into.
+ */
+const QUOTED_DRAFT = '"l"';
 
 /** xterm, its addons and the three DOM watches the screen installs, as closed fakes. */
 const fakes = vi.hoisted(() => {
@@ -192,6 +228,11 @@ vi.mock("@xterm/xterm", () => ({ Terminal: fakes.FakeTerminal }));
 vi.mock("@xterm/addon-fit", () => ({ FitAddon: fakes.FakeFitAddon }));
 vi.mock("@xterm/addon-web-links", () => ({ WebLinksAddon: fakes.FakeWebLinksAddon }));
 
+/** The row and its ghost exactly fill this grid: one column narrower and the ghost must go. */
+const GHOST_ROW_WIDTH = rowWidth(
+	promptRow({ cwd: HOME_PATH, failed: false }, fakes.DEFAULT_COLUMNS, SUGGESTED_COMPLETION)
+);
+
 /** The document, as the screen asks for it: one fetch, one answer. */
 const cv = vi.hoisted(() => ({ loadCv: vi.fn() }));
 vi.mock("@/lib/cv", () => ({ loadCv: cv.loadCv }));
@@ -318,10 +359,21 @@ function output(): string {
 /** The prompt row as the shell paints it, so a case can name the state it expects. */
 function promptPayload(
 	draft: string,
-	options: { readonly columns?: number; readonly failed?: boolean } = {}
+	options: {
+		readonly columns?: number;
+		readonly failed?: boolean;
+		/** The suggestion painted after the draft, between the save and the restore. */
+		readonly ghost?: string;
+	} = {}
 ): string {
 	const state = { cwd: HOME_PATH, failed: options.failed ?? false };
-	return `${CLEAR_LINE}${paintLine(promptRow(state, options.columns ?? fakes.DEFAULT_COLUMNS, draft))}`;
+	const painted = `${CLEAR_LINE}${paintLine(
+		promptRow(state, options.columns ?? fakes.DEFAULT_COLUMNS, draft)
+	)}`;
+
+	return options.ghost === undefined
+		? painted
+		: `${painted}${SAVE_CURSOR}${paintText("dim", options.ghost)}${RESTORE_CURSOR}`;
 }
 
 /** One beat of `export_cv.sh`, painted the way the playback paints it. */
@@ -373,9 +425,24 @@ function noticeText(): string | null {
 	return notice()?.textContent ?? null;
 }
 
-/** A click on a link: the modifier decides whether it travels anywhere. */
+/** A click on a link: the modifier, and the selection on screen, decide whether it travels. */
 function linkClick(init: MouseEventInit = {}): MouseEvent {
 	return new MouseEvent("click", init);
+}
+
+/** The window a click can touch: a tab opener, and a destination nothing else owns. */
+function linkWindow(): { readonly open: MockInstance; readonly location: { href: string } } {
+	const open = vi.spyOn(window, "open").mockImplementation(() => null);
+	const location = { href: "" };
+	Object.defineProperty(window, "location", { value: location, configurable: true });
+	return { open, location };
+}
+
+/** The `activate` the screen installed: the one both link sources are handed. */
+function activateLink(): (event: MouseEvent, text: string) => void {
+	const addon = fakes.FakeWebLinksAddon.created.at(-1);
+	if (addon === undefined) throw new Error("the screen installed no link handler");
+	return addon.activate;
 }
 
 beforeEach(() => {
@@ -628,7 +695,8 @@ describe("TerminalScreen line editor", () => {
 		await mount();
 
 		await send("p");
-		expect(lastPayload()).toBe(promptPayload("p"));
+		// `p` is the start of `pwd`, so the ghost paints the rest of it.
+		expect(lastPayload()).toBe(promptPayload("p", { ghost: "wd" }));
 
 		await send("wd");
 		expect(lastPayload()).toBe(promptPayload("pwd"));
@@ -914,6 +982,117 @@ describe("TerminalScreen completion", () => {
 		await send(TAB);
 
 		expect(writesSince(mark)).toEqual([`${CLEAR_LINE}cat`]);
+	});
+});
+
+describe("TerminalScreen suggestion", () => {
+	it("paints the missing suffix dim after the draft and takes the cursor back", async () => {
+		await mount();
+
+		await send(SUGGESTED_DRAFT);
+
+		const painted = lastPayload();
+		expect(painted).toBe(promptPayload(SUGGESTED_DRAFT, { ghost: SUGGESTED_SUFFIX }));
+		// Written past the cursor, which is then taken straight back: the visitor keeps
+		// typing at the end of the draft, never after the suggestion.
+		expect(painted).toContain(
+			`${SAVE_CURSOR}${paintText("dim", SUGGESTED_SUFFIX)}${RESTORE_CURSOR}`
+		);
+		expect(painted.endsWith(RESTORE_CURSOR)).toBe(true);
+	});
+
+	it("keeps the ghost out of the line, the history and the execution", async () => {
+		await mount();
+		await send(SUGGESTED_DRAFT);
+
+		await send(ENTER);
+
+		// The draft is what ran, never the suggestion painted beside it.
+		expect(output()).toContain(`unknown command: ${SUGGESTED_DRAFT}`);
+
+		await send(ARROW_UP);
+
+		// The history hands back the line as it was typed, ghost and all — under the mark
+		// the failed line left on the prompt.
+		expect(lastPayload()).toBe(
+			promptPayload(SUGGESTED_DRAFT, { ghost: SUGGESTED_SUFFIX, failed: true })
+		);
+	});
+
+	it("accepts the ghost on Tab and on nothing else", async () => {
+		await mount();
+		await send(SUGGESTED_DRAFT);
+		const mark = terminal.writes.length;
+
+		await send(TAB);
+
+		// One candidate inserted whole, and no ghost left to paint: the line is the command.
+		expect(writesSince(mark)).toEqual([promptPayload(SUGGESTED_COMPLETION)]);
+	});
+
+	it.each([
+		{ name: "an ambiguous prefix with no shared extension", draft: AMBIGUOUS_DRAFT },
+		{ name: "a prefix no command matches", draft: UNMATCHED_DRAFT },
+		{ name: "a draft past the command position", draft: ARGUMENT_DRAFT },
+		{ name: "a draft that has reached the completion", draft: SUGGESTED_COMPLETION },
+		{ name: "a quoted token the completion rewrites", draft: QUOTED_DRAFT }
+	])("paints no ghost for $name", async ({ draft }) => {
+		await mount();
+
+		await send(draft);
+
+		expect(lastPayload()).toBe(promptPayload(draft));
+	});
+
+	it("paints no ghost while the completion menu is open", async () => {
+		await mount();
+		await send(AMBIGUOUS_DRAFT);
+		const mark = terminal.writes.length;
+
+		await send(TAB);
+
+		// The line carries the first candidate and the menu the rest: nothing is suggested
+		// over a menu that is already listing what can be typed.
+		expect(writesSince(mark).at(-1)).toBe(promptPayload("cat"));
+	});
+
+	it("paints no ghost while a script plays", async () => {
+		vi.spyOn(Math, "random").mockReturnValue(0);
+		await mount();
+		await sendLine("export_cv.sh");
+		const mark = terminal.writes.length;
+
+		await advance(0);
+
+		// The playback owns the grid: its first beat, and no prompt row to carry a ghost.
+		expect(writesSince(mark)).toEqual([beatPayload(0)]);
+	});
+
+	it("drops the ghost when the row plus the ghost would not fit the grid", async () => {
+		await mount();
+		terminal.cols = GHOST_ROW_WIDTH - 1;
+		window.dispatchEvent(new Event("resize"));
+
+		await send(SUGGESTED_DRAFT);
+
+		expect(lastPayload()).toBe(promptPayload(SUGGESTED_DRAFT, { columns: GHOST_ROW_WIDTH - 1 }));
+	});
+
+	it("paints the ghost again as soon as the grid is wide enough to hold it", async () => {
+		await mount();
+		terminal.cols = GHOST_ROW_WIDTH - 1;
+		window.dispatchEvent(new Event("resize"));
+		await send(SUGGESTED_DRAFT);
+
+		terminal.cols = GHOST_ROW_WIDTH;
+		window.dispatchEvent(new Event("resize"));
+
+		expect(lastPayload()).toBe(
+			promptPayload(SUGGESTED_DRAFT, {
+				columns: GHOST_ROW_WIDTH,
+				ghost: SUGGESTED_SUFFIX
+			})
+		);
 	});
 });
 
@@ -1519,57 +1698,75 @@ describe("TerminalScreen export_cv.sh", () => {
 });
 
 describe("TerminalScreen links", () => {
-	it("opens an http link in a new tab without an opener", async () => {
-		const open = vi.spyOn(window, "open").mockImplementation(() => null);
+	it.each([
+		{ name: "a plain click", init: {} },
+		{ name: "a Ctrl+click", init: { ctrlKey: true } },
+		{ name: "a Cmd+click", init: { metaKey: true } }
+	])("opens an http target in a new tab without an opener on $name", async ({ init }) => {
+		const tab = linkWindow();
 		await mount();
-		const addon = fakes.FakeWebLinksAddon.created.at(-1);
 
-		addon?.activate(linkClick({ ctrlKey: true }), "https://example.test/cv");
+		activateLink()(linkClick(init), WEB_TARGET);
 
-		expect(open).toHaveBeenCalledWith("https://example.test/cv", "_blank", "noopener");
+		expect(tab.open).toHaveBeenCalledWith(WEB_TARGET, "_blank", "noopener");
 	});
 
-	it("hands a mailto link to the OS instead of a tab", async () => {
-		const open = vi.spyOn(window, "open").mockImplementation(() => null);
-		const location = { href: "" };
-		Object.defineProperty(window, "location", { value: location, configurable: true });
+	it.each([
+		{ name: "a plain click", init: {} },
+		{ name: "a Ctrl+click", init: { ctrlKey: true } },
+		{ name: "a Cmd+click", init: { metaKey: true } }
+	])("hands a mailto target to the OS on $name", async ({ init }) => {
+		const tab = linkWindow();
 		await mount();
-		const addon = fakes.FakeWebLinksAddon.created.at(-1);
 
-		addon?.activate(linkClick({ metaKey: true }), "mailto:mario@example.test");
+		activateLink()(linkClick(init), MAIL_TARGET);
 
-		expect(location.href).toBe("mailto:mario@example.test");
-		expect(open).not.toHaveBeenCalled();
-	});
-
-	it("stays inert on a plain click, so a drag across a link still copies", async () => {
-		const open = vi.spyOn(window, "open").mockImplementation(() => null);
-		const location = { href: "" };
-		Object.defineProperty(window, "location", { value: location, configurable: true });
-		await mount();
-		const addon = fakes.FakeWebLinksAddon.created.at(-1);
-
-		addon?.activate(linkClick(), "https://example.test/cv");
-		addon?.activate(linkClick(), "mailto:mario@example.test");
-
-		expect(open).not.toHaveBeenCalled();
-		expect(location.href).toBe("");
+		expect(tab.location.href).toBe(MAIL_TARGET);
+		expect(tab.open).not.toHaveBeenCalled();
 	});
 
 	it.each([
 		{ name: "a javascript: target", target: "javascript:alert(1)" },
 		{ name: "a data: target", target: "data:text/html,<h1>hi</h1>" }
 	])("drops $name instead of following it", async ({ target }) => {
-		const open = vi.spyOn(window, "open").mockImplementation(() => null);
-		const location = { href: "" };
-		Object.defineProperty(window, "location", { value: location, configurable: true });
+		const tab = linkWindow();
 		await mount();
-		const addon = fakes.FakeWebLinksAddon.created.at(-1);
 
-		addon?.activate(linkClick({ ctrlKey: true }), target);
+		activateLink()(linkClick(), target);
 
 		// A document hands the browser no scheme it does not own: no tab, no navigation.
-		expect(open).not.toHaveBeenCalled();
-		expect(location.href).toBe("");
+		expect(tab.open).not.toHaveBeenCalled();
+		expect(tab.location.href).toBe("");
+	});
+
+	it("stays inert on a plain click while a text selection is live", async () => {
+		const tab = linkWindow();
+		await mount();
+		terminal.selection = SELECTED_TEXT;
+
+		activateLink()(linkClick(), WEB_TARGET);
+
+		// A drag across a link still only copies: no tab on the click that ends it.
+		expect(tab.open).not.toHaveBeenCalled();
+
+		// The selection is read on the click, never captured: a fresh click has cleared it
+		// on mousedown, and the same handler then follows the link.
+		terminal.selection = "";
+		activateLink()(linkClick(), WEB_TARGET);
+
+		expect(tab.open).toHaveBeenCalledWith(WEB_TARGET, "_blank", "noopener");
+	});
+
+	it.each([
+		{ name: "Ctrl", init: { ctrlKey: true } },
+		{ name: "Cmd", init: { metaKey: true } }
+	])("follows the link on $name+click even while a selection is live", async ({ init }) => {
+		const tab = linkWindow();
+		await mount();
+		terminal.selection = SELECTED_TEXT;
+
+		activateLink()(linkClick(init), WEB_TARGET);
+
+		expect(tab.open).toHaveBeenCalledWith(WEB_TARGET, "_blank", "noopener");
 	});
 });
