@@ -6,16 +6,16 @@ import "@xterm/xterm/css/xterm.css";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { Terminal } from "@xterm/xterm";
-import type { ILinkHandler, ITerminalOptions } from "@xterm/xterm";
+import type { ITerminalOptions } from "@xterm/xterm";
 
 import { buildContent } from "@/lib/content";
 import { loadCv } from "@/lib/cv";
 import { loadPortrait } from "@/lib/portrait";
-import { promptRow, rowWidth } from "@/lib/terminal";
+import { complete, promptRow, rowWidth } from "@/lib/terminal";
 import type { PromptRow, PromptState } from "@/lib/terminal";
 import { portraitLine } from "@/lib/terminal/commands";
 import { LOADING_REASON, failureLines, welcomeLines } from "@/lib/terminal/content";
-import { dim } from "@/lib/terminal/lines";
+import { dim, span } from "@/lib/terminal/lines";
 import { resolveKey } from "@/lib/terminal/keymap";
 import { scheduleBeats } from "@/lib/terminal/script-data";
 import type { Script } from "@/lib/terminal/script-data";
@@ -24,7 +24,8 @@ import type {
 	ContentDir,
 	Line,
 	PortraitGrid,
-	ShellContext
+	ShellContext,
+	Span
 } from "@/lib/terminal/types";
 
 import { CLEAR_LINE, CLEAR_SCREEN, NEWLINE, bullets, paintLine, paintLines } from "./ansi";
@@ -61,6 +62,11 @@ const ESCAPE = "\x1b";
 const INTERRUPT = "^C";
 /** Walk the cursor back up the rows the prompt itself wrote: only erasing needs it. */
 const CURSOR_UP = "\x1b[A";
+/** DECSC/DECRC: the suggestion is written past the cursor and the cursor taken straight back. */
+const SAVE_CURSOR = "\x1b7";
+const RESTORE_CURSOR = "\x1b8";
+/** A draft with no whitespace is still on its first token: the only position that suggests. */
+const FIRST_TOKEN = /^\S+$/u;
 /** The cursor the prompt wears: a block is the cell the next character lands in, as zsh draws it. */
 const PROMPT_CURSOR_STYLE: ITerminalOptions["cursorStyle"] = "block";
 
@@ -94,37 +100,36 @@ const DOWNLOAD_NAME = "mario-dimodica-cv.pdf";
 const PUNCHLINE_HOLD_MS = 700;
 
 /**
- * A link activates on a held modifier and on nothing else: Ctrl elsewhere, Cmd on a Mac.
- * A plain click stays inert, so dragging a selection across a link copies instead of
- * navigating, and no click ever raises a dialog. The scheme decides the destination: http(s)
- * opens in a new tab without an opener, `mailto:` goes to the OS handler because that is
- * where mail belongs, and anything else is dropped — a document never hands the browser a
- * scheme it does not own.
+ * A link activates on a held modifier — Ctrl elsewhere, Cmd on a Mac — and on a plain click
+ * only while no text is selected, so a drag across a link still copies and only the click
+ * after it navigates: a fresh click clears the selection on mousedown, before the link is
+ * asked for. The scheme decides the destination: http(s) opens in a new tab without an
+ * opener, `mailto:` goes to the OS handler because that is where mail belongs, and anything
+ * else is dropped — a document never hands the browser a scheme it does not own.
+ *
+ * `hasSelection` is read on the click, never captured, so the handler judges the selection
+ * the grid holds at that instant rather than the one it held when the terminal was built.
+ *
+ * The callback is returned on its own because both call sites take it: the link handler xterm
+ * asks for the OSC 8 targets, and the addon that finds addresses in prose. One `activate`
+ * means one set of rules, and one place that decides what a click does.
  */
-function activateLink(event: MouseEvent, text: string): void {
-	if (!event.ctrlKey && !event.metaKey) return;
+function createLinkHandler(hasSelection: () => boolean): (event: MouseEvent, text: string) => void {
+	return (event, text) => {
+		if (!event.ctrlKey && !event.metaKey && hasSelection()) return;
 
-	const scheme = text.toLowerCase();
+		const scheme = text.toLowerCase();
 
-	if (scheme.startsWith(MAILTO_SCHEME)) {
-		window.location.href = text;
-		return;
-	}
+		if (scheme.startsWith(MAILTO_SCHEME)) {
+			window.location.href = text;
+			return;
+		}
 
-	if (!WEB_SCHEMES.some(known => scheme.startsWith(known))) return;
+		if (!WEB_SCHEMES.some(known => scheme.startsWith(known))) return;
 
-	window.open(text, "_blank", "noopener");
+		window.open(text, "_blank", "noopener");
+	};
 }
-
-/**
- * One handler for every link on the grid: the OSC 8 targets the shell writes and the
- * addresses the addon finds in prose. `allowNonHttpProtocols` is what lets the email reach
- * this handler at all — xterm drops any non-http target without it.
- */
-const LINK_HANDLER: ILinkHandler = {
-	allowNonHttpProtocols: true,
-	activate: activateLink
-};
 
 /** How long the copy notice holds before it goes, and how long it takes to go. */
 const NOTICE_HOLD_MS = 1200;
@@ -274,13 +279,18 @@ export function TerminalScreen({ cvUrl }: TerminalScreenProps) {
 		// keystroke must not pull a visitor who is reading scrollback back down to the prompt.
 		const terminal = new Terminal({
 			...TERMINAL_OPTIONS,
-			linkHandler: LINK_HANDLER,
 			scrollOnUserInput: false,
 			cursorStyle: PROMPT_CURSOR_STYLE
 		});
+		// The handler asks the grid whether a selection is live on the click, so it is built
+		// around the terminal it is asked about, and the same `activate` serves both the OSC 8
+		// targets and the addon. `allowNonHttpProtocols` is what lets the email reach it at all:
+		// xterm drops any non-http target without it.
+		const activate = createLinkHandler(() => terminal.hasSelection());
+		terminal.options.linkHandler = { allowNonHttpProtocols: true, activate };
 		const fit = new FitAddon();
 		terminal.loadAddon(fit);
-		terminal.loadAddon(new WebLinksAddon(activateLink));
+		terminal.loadAddon(new WebLinksAddon(activate));
 		terminal.open(container);
 
 		const editor: { current: EditorState } = { current: emptyEditor() };
@@ -351,6 +361,46 @@ export function TerminalScreen({ cvUrl }: TerminalScreenProps) {
 		const currentRow = (): PromptRow =>
 			promptRow(promptState(), terminal.cols, editor.current.session.draft);
 
+		/**
+		 * The suggestion that follows the draft: the rest of the command being typed, worked out
+		 * by the same prefix completion Tab inserts, so it promises nothing Tab will not do. Only
+		 * the first token suggests — `complete` is asked without a tree, so a path completes from
+		 * nothing here — and it waits while the menu is open or a script plays. Display only:
+		 * nothing here writes the session, so the ghost can never be submitted or remembered.
+		 */
+		const suggestion = (row: PromptRow): readonly Span[] => {
+			const { session } = editor.current;
+			if (session.mode === "script" || session.completion !== undefined) return [];
+			if (!FIRST_TOKEN.test(session.draft)) return [];
+
+			const { value } = complete(session, null);
+			if (!value.startsWith(session.draft)) return [];
+
+			const suffix = value.slice(session.draft.length);
+			if (suffix === "") return [];
+			// A row that wrapped would strand the ghost under the prompt erasePrompt cannot reach.
+			if (rowWidth(row) + suffix.length > terminal.cols) return [];
+
+			return [span(suffix, "dim")];
+		};
+
+		/**
+		 * The prompt row as it goes to the grid: cleared, painted, and the suggestion written
+		 * past the cursor and taken back with DECSC/DECRC, so typing continues at the end of the
+		 * draft rather than after the ghost. The width stays the draft's own, so a reflow counts
+		 * the row it must erase and never the suggestion.
+		 */
+		const writePrompt = (row: PromptRow) => {
+			const painted = paintLine(row);
+			const ghost = suggestion(row);
+
+			terminal.write(
+				ghost.length === 0
+					? `${CLEAR_LINE}${painted}`
+					: `${CLEAR_LINE}${painted}${SAVE_CURSOR}${paintLine(ghost)}${RESTORE_CURSOR}`
+			);
+		};
+
 		/** The rows the prompt on screen occupies: chrome and draft over the width it was painted for. */
 		const promptRows = (): number =>
 			Math.max(1, Math.ceil(promptWidth / Math.max(1, promptColumns)));
@@ -377,7 +427,7 @@ export function TerminalScreen({ cvUrl }: TerminalScreenProps) {
 			promptShown = true;
 			promptColumns = terminal.cols;
 			promptWidth = rowWidth(row);
-			terminal.write(`${CLEAR_LINE}${paintLine(row)}`);
+			writePrompt(row);
 		};
 
 		/**
@@ -405,7 +455,7 @@ export function TerminalScreen({ cvUrl }: TerminalScreenProps) {
 
 			promptColumns = terminal.cols;
 			promptWidth = rowWidth(row);
-			terminal.write(`${CLEAR_LINE}${paintLine(row)}`);
+			writePrompt(row);
 		};
 
 		/**
